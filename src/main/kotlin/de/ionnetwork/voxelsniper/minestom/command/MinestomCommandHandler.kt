@@ -1,5 +1,6 @@
 package de.ionnetwork.voxelsniper.minestom.command
 
+import de.ionnetwork.voxelsniper.minestom.state.SniperPersistence
 import com.github.kevindagame.command.VoxelCommand
 import com.github.kevindagame.voxelsniper.entity.player.IPlayer
 import de.ionnetwork.minestomconversion.extension.edit.EditGuards
@@ -70,6 +71,8 @@ object MinestomCommandHandler {
         command.activeIdentifier = identifier
         command.activeAlias = alias
         command.execute(player, args)
+        // Every change to a builder's brushes is a command, so this is where they are saved.
+        SniperPersistence.afterCommand(player)
     }
 
     /**

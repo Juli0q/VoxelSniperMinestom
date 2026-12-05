@@ -1,5 +1,6 @@
 package de.ionnetwork.voxelsniper.minestom.listener
 
+import de.ionnetwork.voxelsniper.minestom.state.SniperPersistence
 import com.github.kevindagame.snipe.Sniper
 import com.github.kevindagame.voxelsniper.block.BlockFace
 import com.github.kevindagame.voxelsniper.entity.player.IPlayer
@@ -73,10 +74,13 @@ object SnipeListener {
         // is moved onto a map by a BuildSwap rotation) must still have somewhere for their brush to
         // live, and the world they get resolves its map per read, so it follows them.
         add(node, EventListener.of(PlayerSpawnEvent::class.java) { event ->
-            MinestomPlayers.join(event.player, MinestomWorld(event.player.uuid))
+            val player = MinestomPlayers.join(event.player, MinestomWorld(event.player.uuid))
+            // Only on the first spawn of a connection: a respawn keeps the same Sniper.
+            if (event.isFirstSpawn) SniperPersistence.restore(player)
         })
         add(node, EventListener.of(PlayerDisconnectEvent::class.java) { event ->
             MinestomPlayers.leave(event.player.uuid)
+            SniperPersistence.forget(event.player.uuid)
         })
         // Right-clicking a block. Minestom's BlockPlacementListener fires this one; it fires
         // PlayerUseItemEvent only for a right click that hit nothing, so a single click never
