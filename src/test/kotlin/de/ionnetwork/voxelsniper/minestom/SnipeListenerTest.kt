@@ -11,11 +11,14 @@ import com.github.kevindagame.voxelsniper.world.IWorld
 import de.ionnetwork.minestomconversion.extension.edit.EditGuards
 import de.ionnetwork.voxelsniper.minestom.guard.ChunkPrefetch
 import de.ionnetwork.voxelsniper.minestom.listener.SnipeListener
+import de.ionnetwork.voxelsniper.minestom.work.MapWork
 import de.ionnetwork.voxelsniper.minestom.world.MinestomWorld
 import net.kyori.adventure.text.Component
 import net.minestom.server.event.Event
 import net.minestom.server.event.EventNode
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -34,41 +37,34 @@ class SnipeListenerTest {
     @AfterTest
     fun deregister() {
         SnipeListener.uninstall()
+        MapWork.forget(player.uniqueId)
         EditGuards.register(null)
     }
 
-    /**
-     * The one thing `SnipeGuard.guard` cannot do for itself. The real `runOnMapThread` is
-     * `instance.scheduler().scheduleNextTick(work)` (read from `BuildEditTarget` in the shipped
-     * `MinestomConversion.jar` with `javap -c`), so it *always* defers; a snipe that ran on the
-     * listener's thread would read and write the map off its own tick.
-     */
     @Test
-    fun `the snipe runs inside runOnMapThread, never before it`() {
-        val target = FakeEditTarget().apply { deferMapThread = true }
-        guard.targets[player.uniqueId] = target
-        var sniped = false
+    fun `the snipe runs on a worker, never on the listener's thread`() {
+        guard.targets[player.uniqueId] = FakeEditTarget()
+        val ranOn = CompletableFuture<Thread>()
 
-        SnipeListener.dispatchOnMapThread(player, brushSize = 3) { sniped = true }
+        SnipeListener.dispatchSnipe(player, brushSize = 3) { ranOn.complete(Thread.currentThread()) }
 
-        assertFalse(sniped, "the snipe must not run on the listener's thread")
-        target.runDeferredMapThread()
-        assertTrue(sniped, "the snipe must run once the map thread picks the work up")
+        assertTrue(ranOn.get(5, TimeUnit.SECONDS).name.startsWith("voxelsniper-"))
     }
 
     @Test
-    fun `the chunks the brush will read are loaded before the map thread is asked for anything`() {
-        val target = FakeEditTarget().apply { deferMapThread = true }
+    fun `the chunks the brush will read are loaded before it runs`() {
+        val target = FakeEditTarget()
         guard.targets[player.uniqueId] = target
+        val loaded = CompletableFuture<Set<Pair<Int, Int>>>()
 
-        SnipeListener.dispatchOnMapThread(player, brushSize = 3) { }
+        SnipeListener.dispatchSnipe(player, brushSize = 3) { loaded.complete(target.loadedChunks()) }
 
         // Centred on the player, so it covers what the brush reads before it has any operation list.
         val expected = ChunkPrefetch
             .keysFor(8, 8, 3 + SnipeListener.PREFETCH_MARGIN)
             .map { (it ushr 32).toInt() to it.toInt() }
             .toSet()
-        assertEquals(expected, target.loadedChunks())
+        assertEquals(expected, loaded.get(5, TimeUnit.SECONDS))
     }
 
     @Test
@@ -76,7 +72,7 @@ class SnipeListenerTest {
         guard.targets[player.uniqueId] = null
         var sniped = false
 
-        SnipeListener.dispatchOnMapThread(player, brushSize = 3) { sniped = true }
+        SnipeListener.dispatchSnipe(player, brushSize = 3) { sniped = true }
 
         assertFalse(sniped)
         assertEquals(listOf(player.uniqueId to guard.reason), guard.messages)
@@ -87,7 +83,7 @@ class SnipeListenerTest {
         EditGuards.register(null)
         var sniped = false
 
-        SnipeListener.dispatchOnMapThread(player, brushSize = 3) { sniped = true }
+        SnipeListener.dispatchSnipe(player, brushSize = 3) { sniped = true }
 
         assertFalse(sniped)
     }
@@ -98,11 +94,14 @@ class SnipeListenerTest {
      * there is nothing left to unwind; what is left is telling the log which player it was.
      */
     @Test
-    fun `a failing snipe is contained rather than thrown at the map thread`() {
-        val target = FakeEditTarget()
-        guard.targets[player.uniqueId] = target
+    fun `a failing snipe does not keep the next one from running`() {
+        guard.targets[player.uniqueId] = FakeEditTarget()
+        val next = CompletableFuture<Unit>()
 
-        SnipeListener.dispatchOnMapThread(player, brushSize = 3) { error("brush exploded") }
+        SnipeListener.dispatchSnipe(player, brushSize = 3) { error("brush exploded") }
+        SnipeListener.dispatchSnipe(player, brushSize = 3) { next.complete(Unit) }
+
+        next.get(5, TimeUnit.SECONDS)
     }
 
     @Test

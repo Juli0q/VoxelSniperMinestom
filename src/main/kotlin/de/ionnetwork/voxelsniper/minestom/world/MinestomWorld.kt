@@ -12,6 +12,7 @@ import com.github.kevindagame.voxelsniper.world.IWorld
 import de.ionnetwork.minestomconversion.extension.edit.EditGuards
 import de.ionnetwork.minestomconversion.extension.edit.EditTarget
 import de.ionnetwork.voxelsniper.minestom.block.MinestomBlock
+import de.ionnetwork.voxelsniper.minestom.work.MapWork
 import java.util.UUID
 
 /**
@@ -55,9 +56,12 @@ class MinestomWorld private constructor(
      * one that does not exist. Failing the read instead aborts the snipe before any operation list
      * exists, and the builder's map is left alone. The listener and the guard both check for a map
      * before a snipe starts, so reaching this means the session ended mid-snipe.
+     *
+     * The one place a target is held is [MapWork]: a snipe or command on a worker reads one map, as it was, from
+     * its first block to its last, and the guard refuses the result if the builder's map is another one by then.
      */
     val target: EditTarget
-        get() = fixed ?: resolve()
+        get() = fixed ?: owner?.let(MapWork::target) ?: resolve()
 
     private fun resolve(): EditTarget {
         val owner = owner ?: error("MinestomWorld has neither an owner to resolve nor a target to read")

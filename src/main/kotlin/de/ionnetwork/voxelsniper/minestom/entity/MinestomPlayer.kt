@@ -10,6 +10,7 @@ import com.github.kevindagame.voxelsniper.vector.VoxelVector
 import de.ionnetwork.minestomconversion.extension.edit.EditGuards
 import de.ionnetwork.minestomconversion.extension.edit.EditTarget
 import de.ionnetwork.voxelsniper.minestom.platform.MaterialRegistry
+import de.ionnetwork.voxelsniper.minestom.work.MapWork
 import de.ionnetwork.voxelsniper.minestom.world.MinestomWorld
 import net.kyori.adventure.text.Component
 import net.minestom.server.coordinate.Pos
@@ -81,17 +82,34 @@ class MinestomPlayer(
      */
     override fun hasPermission(permissionNode: String): Boolean = grantsVoxelSniperNode(permissionNode)
 
-    override fun isSneaking(): Boolean = handle.isSneaking
+    /** What the builder is doing right now, for the work a click or command starts. */
+    fun stance() = MapWork.Stance(handle.position, handle.eyeHeight, heldNow(), handle.isSneaking)
+
+    // Core asks for all of these while a snipe or command runs, which can be a while after the click. The builder
+    // has walked on and looks elsewhere by then, so it gets what was true at the click.
+
+    override fun getLocation(): BaseLocation = MapWork.stance(uniqueId)?.let { at(it.position, 0.0) } ?: super.getLocation()
+
+    override fun getEyeLocation(): BaseLocation =
+        MapWork.stance(uniqueId)?.let { at(it.position, it.eyeHeight) } ?: super.getEyeLocation()
+
+    private fun at(pos: Pos, up: Double) = BaseLocation(world, pos.x(), pos.y() + up, pos.z(), pos.yaw(), pos.pitch())
+
+    override fun isSneaking(): Boolean = MapWork.stance(uniqueId)?.sneaking ?: handle.isSneaking
 
     /** Air for an empty hand, and for any item this server has no [VoxelMaterial] for. */
-    override fun getItemInHand(): VoxelMaterial {
+    override fun getItemInHand(): VoxelMaterial = MapWork.stance(uniqueId)?.held ?: heldNow()
+
+    private fun heldNow(): VoxelMaterial {
         val key = handle.itemInMainHand.material().key()
         return MaterialRegistry.of(key.namespace(), key.value())
             ?: MaterialRegistry.of("minecraft", "air")!!
     }
 
+    /** On the player's own tick: `/vox` and the warp brush call this from a [MapWork] worker. */
     override fun teleport(location: BaseLocation) {
-        handle.teleport(Pos(location.x, location.y, location.z, location.yaw, location.pitch))
+        val to = Pos(location.x, location.y, location.z, location.yaw, location.pitch)
+        handle.scheduler().scheduleNextTick { handle.teleport(to) }
     }
 
     /** No brush needs this on a build map; JockeyBrush is the only caller and it is unguarded anyway. */

@@ -12,8 +12,12 @@ import com.github.kevindagame.voxelsniper.world.IWorld
 import de.ionnetwork.minestomconversion.extension.edit.EditGuards
 import de.ionnetwork.voxelsniper.minestom.FakeEditGuard
 import de.ionnetwork.voxelsniper.minestom.FakeEditTarget
+import de.ionnetwork.voxelsniper.minestom.work.MapWork
 import net.kyori.adventure.text.Component
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -22,14 +26,13 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
- * Commands read the map, so they belong on the map's thread.
+ * Commands read the map, so they run on a worker with a copy of it, in line with the builder's snipes.
  *
  * `/v`, `/vi`, `/vir` and `/vr` all build a `BlockHelper(player)` and ray-trace for the block the
  * builder is looking at (`VoxelVoxelCommand:35`, `VoxelInkCommand:36`, `VoxelInkReplaceCommand:36`,
  * `VoxelReplaceCommand:35` in VoxelSniperCore 8.14.0), and `/vox` scans a column with
  * `getHighestBlockYAt` (`VoxelVoxCommand:55,101`). Every one of those reaches `EditTarget.blockAt`,
- * which the SPI marks "Map thread only". Minestom runs a command executor on the thread that
- * processed the packet, which is not that thread.
+ * which the SPI marks "Map thread only", and none of them is worth stopping that thread for.
  */
 class CommandDispatchTest {
 
@@ -40,19 +43,24 @@ class CommandDispatchTest {
     fun register() = EditGuards.register(guard)
 
     @AfterTest
-    fun deregister() = EditGuards.register(null)
+    fun deregister() {
+        MapWork.forget(player.uniqueId)
+        EditGuards.register(null)
+    }
 
     @Test
-    fun `a command runs on the map thread, never on the caller's`() {
-        val target = FakeEditTarget().apply { deferMapThread = true }
+    fun `a command runs on a worker, after the snipe that was asked for before it`() {
+        val target = FakeEditTarget()
         guard.targets[player.uniqueId] = target
         val command = RecordingCommand()
+        val snipe = CountDownLatch(1)
+        MapWork.submit(player.uniqueId, target) { snipe.await(5, TimeUnit.SECONDS) }
 
         MinestomCommandHandler.execute(command, player, "b", "b", arrayOf("ball"))
 
-        assertFalse(command.ran, "a command that reads the map must not run on the caller's thread")
-        target.runDeferredMapThread()
-        assertTrue(command.ran, "the command must run once the map thread picks the work up")
+        assertFalse(command.ran, "the command would change the brush the snipe is using")
+        snipe.countDown()
+        assertTrue(command.finished.get(5, TimeUnit.SECONDS).name.startsWith("voxelsniper-"))
         assertEquals(listOf("ball"), command.args)
     }
 
@@ -63,12 +71,11 @@ class CommandDispatchTest {
      */
     @Test
     fun `the identifier and alias the player typed are in place when the command runs`() {
-        val target = FakeEditTarget().apply { deferMapThread = true }
-        guard.targets[player.uniqueId] = target
+        guard.targets[player.uniqueId] = FakeEditTarget()
         val command = RecordingCommand()
 
         MinestomCommandHandler.execute(command, player, "b", "brush", emptyArray())
-        target.runDeferredMapThread()
+        command.finished.get(5, TimeUnit.SECONDS)
 
         assertEquals("b" to "brush", command.seenIdentifiers)
     }
@@ -118,6 +125,8 @@ class CommandDispatchTest {
 
 /** Records when and with what it was run. No permission set, so `execute` reaches `doCommand`. */
 private class RecordingCommand : VoxelCommand("recording") {
+    val finished = CompletableFuture<Thread>()
+    @Volatile
     var ran = false
     var args: List<String> = emptyList()
     var seenIdentifiers: Pair<String, String>? = null
@@ -126,6 +135,7 @@ private class RecordingCommand : VoxelCommand("recording") {
         ran = true
         this.args = args.toList()
         seenIdentifiers = activeIdentifier to activeAlias
+        finished.complete(Thread.currentThread())
         return true
     }
 

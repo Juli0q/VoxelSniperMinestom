@@ -12,7 +12,8 @@ import com.github.kevindagame.voxelsniper.material.VoxelMaterial
 import com.google.gson.Gson
 import de.ionnetwork.minestomconversion.extension.state.PlayerStateStore
 import de.ionnetwork.minestomconversion.extension.state.PlayerStates
-import de.ionnetwork.voxelsniper.minestom.entity.MinestomPlayer
+import de.ionnetwork.voxelsniper.minestom.entity.MinestomPlayers
+import de.ionnetwork.voxelsniper.minestom.work.MapWork
 import org.slf4j.LoggerFactory
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -62,7 +63,7 @@ object SniperPersistence {
         null
     }
 
-    /** Reads what [player] had and applies it on their own thread, unless they already changed something. */
+    /** Reads what [player] had and applies it in line with their snipes and commands, unless they already changed something. */
     fun restore(player: IPlayer) {
         val store = store() ?: return
         val uuid = player.uniqueId
@@ -72,10 +73,11 @@ object SniperPersistence {
                 return@whenComplete
             }
             if (raw == null) return@whenComplete
-            val handle = (player as? MinestomPlayer)?.handle ?: return@whenComplete
-            handle.scheduler().scheduleNextTick {
+            MapWork.submit(uuid, target = null) {
+                // Left again before it was read.
+                if (MinestomPlayers.byUuid(uuid) !== player) return@submit
                 // A command already ran this visit: what the player did wins over what was stored.
-                if (last.containsKey(uuid)) return@scheduleNextTick
+                if (last.containsKey(uuid)) return@submit
                 try {
                     apply(player.sniper, gson.fromJson(raw, Stored::class.java))
                     last[uuid] = snapshotJson(player.sniper)
@@ -95,8 +97,11 @@ object SniperPersistence {
             log.warn("Could not read VoxelSniper setup of {}: {}", player.name, e.message)
             return
         }
-        if (last.put(player.uniqueId, json) == json) return
-        store.save(player.uniqueId, KEY, json)
+        val changed = last.put(player.uniqueId, json) != json
+        // A command can still be running when its player disconnects. Remembered past that, it would look like a
+        // command of their next visit, and their setup would not be restored.
+        if (MinestomPlayers.byUuid(player.uniqueId) !== player) last.remove(player.uniqueId)
+        if (changed) store.save(player.uniqueId, KEY, json)
     }
 
     fun forget(player: UUID) {

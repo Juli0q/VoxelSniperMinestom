@@ -14,8 +14,7 @@ import java.util.function.IntConsumer
 /**
  * An EditTarget that records instead of writing.
  *
- * `runOnMapThread` runs inline so tests stay synchronous, unless `deferMapThread` is set; every other
- * method captures what it was asked to do so a test can assert on it. `rejection` makes `check`
+ * Every method captures what it was asked to do so a test can assert on it. `rejection` makes `check`
  * refuse.
  *
  * The edit bracket is modelled, not faked away, because the real one has state a caller can corrupt.
@@ -75,6 +74,9 @@ class FakeEditTarget(
     /** Makes [stage] throw, for exercising a guard's failure path. */
     var failOnStage: RuntimeException? = null
 
+    /** Makes [commitEdit] throw. */
+    var failOnCommit: RuntimeException? = null
+
     /**
      * Holds [commitEdit]'s callback until [runDeferredCommits], the way the real one does: it hands
      * the batch to `EditEngine.applyPrebuilt`, which runs it on the instance scheduler's next tick,
@@ -91,28 +93,8 @@ class FakeEditTarget(
 
     fun set(x: Int, y: Int, z: Int, block: Block) { blocks[Triple(x, y, z)] = block }
 
-    /**
-     * Inline by default so tests stay synchronous, deferred when [deferMapThread] is set.
-     *
-     * Deferring is what the real one always does - `BuildEditTarget.runOnMapThread` is
-     * `instance.scheduler().scheduleNextTick(work)` (disassembled from the shipped
-     * `MinestomConversion.jar` with `javap -c`) - so a test that needs to see whether a caller
-     * depends on the work having already run has to be able to hold it back.
-     */
-    override fun runOnMapThread(runnable: Runnable) {
-        if (deferMapThread) mapThreadWork += runnable else runnable.run()
-    }
-
-    /** Makes [runOnMapThread] queue its work instead of running it, the way the real one does. */
-    var deferMapThread = false
-    private val mapThreadWork = mutableListOf<Runnable>()
-
-    /** Runs whatever [runOnMapThread] queued, i.e. lets the map tick. */
-    fun runDeferredMapThread() {
-        val due = mapThreadWork.toList()
-        mapThreadWork.clear()
-        due.forEach(Runnable::run)
-    }
+    /** Nothing here asks for the map's thread any more: work runs on a worker, and `commitEdit` hops by itself. */
+    override fun runOnMapThread(runnable: Runnable) = throw NotImplementedError("a snipe has no business on the map thread")
 
     override fun ensureLoaded(chunks: LongArray) { loaded += chunks }
 
@@ -123,17 +105,28 @@ class FakeEditTarget(
      */
     fun loadedChunks(): Set<Pair<Int, Int>> =
         loaded.flatMap { keys -> keys.map { (it ushr 32).toInt() to it.toInt() } }.toSet()
-    override fun mapId(): String = "test-map"
+
+    var map = "test-map"
+    override fun mapId(): String = map
     override fun minY(): Int = minHeight
     override fun maxY(): Int = maxHeight
     override fun maxBlocks(): Int = maxBlocks
-    override fun blockAt(x: Int, y: Int, z: Int): Block = blocks[Triple(x, y, z)] ?: Block.AIR
+
+    /** How often the live map was read, which on the real target only the map's own thread may do. */
+    var liveReads = 0
+    val snapshots = mutableListOf<Triple<Int, Int, Int>>()
+
+    override fun blockAt(x: Int, y: Int, z: Int): Block {
+        liveReads++
+        return blocks[Triple(x, y, z)] ?: Block.AIR
+    }
 
     override fun snapshotSection(sectionX: Int, sectionY: Int, sectionZ: Int): BlockSection {
+        snapshots += Triple(sectionX, sectionY, sectionZ)
         val out = arrayOfNulls<Block>(BlockSection.BLOCK_COUNT)
         var i = 0
         for (y in 0 until BlockSection.SIZE) for (z in 0 until BlockSection.SIZE) for (x in 0 until BlockSection.SIZE) {
-            out[i++] = blockAt(sectionX * 16 + x, sectionY * 16 + y, sectionZ * 16 + z)
+            out[i++] = blocks[Triple(sectionX * 16 + x, sectionY * 16 + y, sectionZ * 16 + z)] ?: Block.AIR
         }
         @Suppress("UNCHECKED_CAST")
         return BlockSection(sectionX, sectionY, sectionZ, out as Array<Block>)
@@ -167,6 +160,7 @@ class FakeEditTarget(
 
     override fun commitEdit(onDone: IntConsumer) {
         if (!editOpen) return
+        failOnCommit?.let { throw it }
         val applied = pendingCount
         editOpen = false
         pendingCount = 0

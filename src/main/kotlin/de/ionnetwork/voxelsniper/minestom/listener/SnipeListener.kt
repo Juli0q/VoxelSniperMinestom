@@ -5,8 +5,10 @@ import com.github.kevindagame.snipe.Sniper
 import com.github.kevindagame.voxelsniper.block.BlockFace
 import com.github.kevindagame.voxelsniper.entity.player.IPlayer
 import de.ionnetwork.minestomconversion.extension.edit.EditGuards
+import de.ionnetwork.voxelsniper.minestom.entity.MinestomPlayer
 import de.ionnetwork.voxelsniper.minestom.entity.MinestomPlayers
 import de.ionnetwork.voxelsniper.minestom.guard.ChunkPrefetch
+import de.ionnetwork.voxelsniper.minestom.work.MapWork
 import de.ionnetwork.voxelsniper.minestom.world.MinestomWorld
 import net.minestom.server.MinecraftServer
 import net.minestom.server.entity.PlayerHand
@@ -22,20 +24,13 @@ import org.slf4j.LoggerFactory
 import java.util.UUID
 
 /**
- * Turns a builder's clicks into snipes, on the thread that owns the map they are editing.
+ * Turns a builder's clicks into snipes, on a worker ([MapWork]).
  *
- * **The whole `Sniper.snipe` call runs inside `runOnMapThread`, not just the write.** Brush
- * computation reads the map as it goes - ErodeBrush and OverlayBrush read neighbours per position,
- * and every brush ray-traces for its target block first - and `EditTarget` says plainly that reads
- * and writes both belong on the map's own thread because "Minestom chunk access is not thread-safe,
- * so an edit built or applied anywhere else is racing the tick".
- *
- * The dispatch has to happen here rather than inside
- * [SnipeGuard][de.ionnetwork.voxelsniper.minestom.guard.SnipeGuard]: the real `runOnMapThread` is
- * `instance.scheduler().scheduleNextTick(work)` (`BuildEditTarget`, read from the shipped
- * `MinestomConversion.jar` with `javap -c`), so it always defers by a tick. A guard that wrapped
- * itself in it would return *before* it had cancelled a single operation, and core's own write loop -
- * which runs the moment the snipe event returns - would write the whole change set unguarded.
+ * **The whole `Sniper.snipe` call runs there**, reading copies of the map: brush computation reads as it goes -
+ * ErodeBrush and OverlayBrush read neighbours per position, and every brush ray-traces for its target block first -
+ * and none of that may happen on the tick, which every map of the node shares. The blocks go into the map in one
+ * batch, on the map's own thread, once the build server has allowed them
+ * ([SnipeGuard][de.ionnetwork.voxelsniper.minestom.guard.SnipeGuard]).
  */
 object SnipeListener {
 
@@ -45,8 +40,7 @@ object SnipeListener {
      * The brush acts on the block it ray-traced to, not on the builder, so the prefetched square has
      * to be wide enough to hold that block plus the brush's own reach. One chunk of slack covers a
      * builder aiming at their feet or just past them, which is what a brush is normally used for.
-     * [ChunkPrefetch.keysFor] documents what this does not cover, and why widening it would cost more
-     * than it saves.
+     * A brush that looks further still gets its chunks, one at a time ([ChunkPrefetch.keysFor]).
      */
     internal const val PREFETCH_MARGIN = 16
 
@@ -80,6 +74,7 @@ object SnipeListener {
         })
         add(node, EventListener.of(PlayerDisconnectEvent::class.java) { event ->
             MinestomPlayers.leave(event.player.uuid)
+            MapWork.forget(event.player.uuid)
             SniperPersistence.forget(event.player.uuid)
         })
         // Right-clicking a block. Minestom's BlockPlacementListener fires this one; it fires
@@ -129,25 +124,22 @@ object SnipeListener {
         val tool = sniper.getSnipeTool(sniper.getToolId(held)) ?: return
         if (!tool.hasToolAssigned(held)) return
 
-        dispatchOnMapThread(player, tool.snipeData.brushSize) {
-            // Read again on the map thread, deliberately: this is the snipe core will act on, and
-            // the item is what decides which tool and which action it uses.
-            sniper.snipe(action, player.itemInHand, null, BlockFace.SELF)
+        dispatchSnipe(player, tool.snipeData.brushSize) {
+            // Gone by now: their Sniper is no longer the one a next visit gets.
+            if (MinestomPlayers.byUuid(uuid) === player) sniper.snipe(action, held, null, BlockFace.SELF)
         }
     }
 
     /**
-     * Loads what the brush will read, then hands [snipe] to the map's own thread.
+     * Queues [snipe] behind whatever this builder has asked for before, with the chunks the brush will read loaded.
      *
      * [snipe] is a parameter so a test can watch *when* it runs without standing up core's brush
      * manager; [dispatch] supplies the real one.
      *
-     * The target resolved here is used for the prefetch and the hand-off only. `SnipeGuard` resolves
-     * its own when the snipe event fires a tick later, which is the resolution that decides where the
-     * blocks land - and by then the session may have moved, which is exactly why the SPI forbids
-     * holding one.
+     * `SnipeGuard` resolves the map again when the snipe event fires, and drops the result if the session has moved
+     * to another one since.
      */
-    internal fun dispatchOnMapThread(player: IPlayer, brushSize: Int, snipe: () -> Unit) {
+    internal fun dispatchSnipe(player: IPlayer, brushSize: Int, snipe: () -> Unit) {
         val uuid = player.uniqueId
         // Null on a server that is not a build node: nothing to edit and nothing to say about it.
         val guard = EditGuards.get() ?: return
@@ -159,24 +151,19 @@ object SnipeListener {
             return
         }
 
-        // Before the hand-off, not inside it: `ensureLoaded` blocks on `CompletableFuture.allOf(..)
-        // .join()` until every chunk is in, and the map thread is the one thread that cannot afford
-        // to wait for its own chunk loads. The SPI says the same - "safe to call from a worker
-        // thread, and expected to be - the waiting belongs there".
         val at = player.location
-        target.ensureLoaded(ChunkPrefetch.keysFor(at.blockX, at.blockZ, brushSize + PREFETCH_MARGIN))
-
-        target.runOnMapThread {
+        val chunks = ChunkPrefetch.keysFor(at.blockX, at.blockZ, brushSize + PREFETCH_MARGIN)
+        val taken = MapWork.submit(uuid, target, (player as? MinestomPlayer)?.stance(), chunks, droppable = true) {
             try {
                 snipe()
             } catch (failure: Throwable) {
-                // Minestom's scheduler routes this to its ExceptionManager, which reports it as an
-                // anonymous server error. Naming the player and the extension here is the difference
-                // between a diagnosable report and a stack trace nobody can place. Nothing is left
-                // half-written: the guard's own `finally` aborts the edit and cancels every block
-                // operation before this sees the failure.
+                // Naming the player and the extension here is the difference between a diagnosable
+                // report and a stack trace nobody can place. Nothing is left half-written: the guard's
+                // own `finally` aborts the edit and cancels every block operation before this sees the
+                // failure.
                 log.error("VoxelSniper snipe failed for {} ({})", player.name, uuid, failure)
             }
         }
+        if (!taken) log.debug("VoxelSniper: dropped a click of {}, their earlier ones are still running", player.name)
     }
 }

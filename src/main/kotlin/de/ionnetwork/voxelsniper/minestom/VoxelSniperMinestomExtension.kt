@@ -109,8 +109,8 @@ class VoxelSniperMinestomExtension : Extension {
          * in sync by hand when a call site is added or removed.
          */
         val REQUIRED_TARGET_METHODS = listOf(
-            "runOnMapThread", "ensureLoaded", "mapId", "minY", "maxY",
-            "blockAt", "check", "beginEdit", "stage", "commitEdit",
+            "ensureLoaded", "mapId", "minY", "maxY",
+            "blockAt", "snapshotSection", "check", "beginEdit", "stage", "commitEdit",
             "abortEdit", "canEverPlace", "sendPrefixed", "reportProgress", "message"
         )
     }

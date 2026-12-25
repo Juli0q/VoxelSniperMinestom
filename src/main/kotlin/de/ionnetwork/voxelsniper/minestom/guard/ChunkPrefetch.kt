@@ -33,14 +33,10 @@ object ChunkPrefetch {
      * only flooring puts block -1 in chunk -1.
      *
      * **What this does not cover.** The caller centres it on the builder, because the block a brush
-     * acts on is not known until core ray-traces for it. `BlockHelper` traces up to
-     * `DEFAULT_RANGE = 250` blocks (VoxelSniperCore 8.14.0), so a builder aiming past this square at
-     * a chunk nothing has loaded still reads an unloaded chunk. That is deliberately not solved by
-     * widening the square: 250 blocks each way is ~1,000 chunks to load on every single click, on a
-     * tick thread, and the failure it would prevent is a logged exception that writes nothing - the
-     * over-fetch would be the worse of the two. The multi-block brushes (Canyon, Ocean, Extrude,
-     * Move, CopyPasta, Pull, FlatOcean, CanyonSelection) reach past their brush size for the same
-     * reason and are the same known gap (spec section 8).
+     * acts on is not known until core ray-traces for it, up to `DEFAULT_RANGE = 250` blocks away
+     * (`BlockHelper`, VoxelSniperCore 8.14.0). Whatever lies outside the square is loaded when it is
+     * first read ([SnapshotTarget][de.ionnetwork.voxelsniper.minestom.work.SnapshotTarget]), one chunk after
+     * the other. Loading ~1,000 chunks on every click to save that wait would be the worse of the two.
      */
     fun keysFor(centreX: Int, centreZ: Int, radius: Int): LongArray {
         val minChunkX = Math.floorDiv(centreX - radius, 16)

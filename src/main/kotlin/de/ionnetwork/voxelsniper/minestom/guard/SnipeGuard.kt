@@ -7,6 +7,7 @@ import de.ionnetwork.minestomconversion.extension.edit.EditGuards
 import de.ionnetwork.minestomconversion.extension.edit.EditProgress
 import de.ionnetwork.minestomconversion.extension.edit.EditRejection
 import de.ionnetwork.minestomconversion.extension.edit.EditTarget
+import de.ionnetwork.voxelsniper.minestom.work.MapWork
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -21,11 +22,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * make a refusal write nothing, and install an extent above WorldEdit's counters just to make a
  * refusal report zero. Both properties are free here.
  *
- * Threading: [guard] runs on its caller's thread and must therefore be called on the map thread,
- * because `EditTarget.stage` is map-thread-only. It deliberately does not wrap itself in
- * `EditTarget.runOnMapThread`: the real implementation of that always defers to the next tick, so
- * the guard would return before it had cancelled anything and core's write loop would run the
- * unguarded blocks in the meantime. Getting the snipe onto the map thread is the listener's job.
+ * Threading: [guard] runs on its caller's thread, which is a [MapWork] worker. Checking, loading and
+ * staging belong there, as they do for WorldEdit; `commitEdit` takes the finished batch to the map's
+ * own thread by itself. The guard must not defer any of it: it would return before it had cancelled
+ * anything, and core's write loop would run the unguarded blocks in the meantime.
  */
 object SnipeGuard {
 
@@ -102,6 +102,13 @@ object SnipeGuard {
             event.isCancelled = true
             return
         }
+        // Computed from one map, so it must not be written into another: the builder's session can move on
+        // while a brush is still running.
+        val read = MapWork.target(uuid)
+        if (read != null && read.mapId() != target.mapId()) {
+            event.isCancelled = true
+            return
+        }
         guard(target, event.operations, event.brush.name)
     }
 
@@ -134,6 +141,7 @@ object SnipeGuard {
         if (blockOps.isEmpty()) return Outcome.NothingToDo
 
         val startedAt = System.currentTimeMillis()
+        var landed: () -> Unit = {}
         try {
             val changes = SnipeChanges(blockOps)
             // Block operations that produced no writes: every one of them carried block data this
@@ -162,8 +170,11 @@ object SnipeGuard {
             target.ensureLoaded(chunkKeysCovering(changes))
 
             target.stage(changes)
+            // The builder's next click reads these blocks, so it waits for them.
+            landed = MapWork.holdUntilLanded()
             target.commitEdit { applied ->
-                // Runs on the map's next tick, off this call stack.
+                // Runs on the map's own thread once the blocks are in, off this call stack.
+                landed()
                 target.reportProgress(
                     EditProgress(brushName, applied.toLong(), System.currentTimeMillis() - startedAt, submitted.toLong())
                 )
@@ -179,6 +190,8 @@ object SnipeGuard {
             // An edit left open would hold this session's batch for the rest of the session, and the
             // dirty counter would shrink every later edit's budget.
             target.abortEdit()
+            // Nothing is on its way to the map, so the next click has nothing to wait for.
+            landed()
             throw failure
         } finally {
             // Cancelled on every exit, including the refusal and the failure: a block this guard did

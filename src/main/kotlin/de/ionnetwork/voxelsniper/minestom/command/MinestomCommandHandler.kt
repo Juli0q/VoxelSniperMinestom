@@ -4,6 +4,8 @@ import de.ionnetwork.voxelsniper.minestom.state.SniperPersistence
 import com.github.kevindagame.command.VoxelCommand
 import com.github.kevindagame.voxelsniper.entity.player.IPlayer
 import de.ionnetwork.minestomconversion.extension.edit.EditGuards
+import de.ionnetwork.voxelsniper.minestom.entity.MinestomPlayer
+import de.ionnetwork.voxelsniper.minestom.work.MapWork
 
 /**
  * Turns a [VoxelCommand] into something Minestom can execute and complete.
@@ -15,15 +17,14 @@ import de.ionnetwork.minestomconversion.extension.edit.EditGuards
 object MinestomCommandHandler {
 
     /**
-     * Runs [command] on the thread that owns the builder's map, when there is one.
+     * Runs [command] on a worker, in line with the builder's snipes, when they have a map ([MapWork]).
      *
      * Commands read the map: `/v`, `/vi`, `/vir` and `/vr` build a `BlockHelper(player)` and
      * ray-trace for the block the builder is looking at (`VoxelVoxelCommand:35`, `VoxelInkCommand:36`,
      * `VoxelInkReplaceCommand:36`, `VoxelReplaceCommand:35`), and `/vox` scans a column through
-     * `getHighestBlockYAt` (`VoxelVoxCommand:55,101`). All of those reach `EditTarget.blockAt`, which
-     * the SPI marks "Map thread only - see runOnMapThread", for the same reason a snipe is dispatched
-     * there: Minestom chunk access is not thread-safe, and Minestom runs a command executor on
-     * whichever thread processed the packet.
+     * `getHighestBlockYAt` (`VoxelVoxCommand:55,101`). [MapWork] gives them a copy of the map to read,
+     * as it does a snipe. The line matters as much: a command changes the brush a running snipe is
+     * using, so it waits for that one, and the next click waits for the command.
      *
      * **What is gated is the hand-off, not the command.** The other nine commands - `/b`, `/vs`, the
      * performer, default, variables, brush-tool, material and undo commands - touch nothing but
@@ -57,14 +58,13 @@ object MinestomCommandHandler {
             run(command, player, identifier, alias, args)
             return
         }
-        target.runOnMapThread { run(command, player, identifier, alias, args) }
+        MapWork.submit(player.uniqueId, target, (player as? MinestomPlayer)?.stance()) { run(command, player, identifier, alias, args) }
     }
 
     private fun run(command: VoxelCommand, player: IPlayer, identifier: String, alias: String, args: Array<String>) {
         // activeIdentifier/activeAlias are plain, non-volatile fields on VoxelCommand, and command
         // is one instance per command shared across every player - core's own design, not this
-        // hand-off's. Now that execute() dispatches onto the map thread while the packet thread can
-        // still be running another command on the same VoxelCommand, a race can bind a wrong
+        // hand-off's. Two builders' commands can run at once, so a race can bind a wrong
         // %alias% into a usage message. Bounded to that: a cosmetic misprint, not a write. Fixing it
         // for real needs a core API change (per-invocation state instead of per-command fields),
         // which is out of scope here.
